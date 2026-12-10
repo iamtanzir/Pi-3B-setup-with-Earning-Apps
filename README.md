@@ -37,6 +37,7 @@ Everything is 64-bit compatible, resource-optimized for the Pi 3B's limited RAM 
 After completing Parts 1–4 (USB boot + SSD + base OS + Docker), you can deploy everything with one script:
 
 ```bash
+sudo apt update && sudo apt install -y git   # skip if git is already installed
 git clone https://github.com/iamtanzir/Pi-3B-setup-with-Earning-Apps.git
 cd Pi-3B-setup-with-Earning-Apps
 cp .env.example .env
@@ -71,10 +72,10 @@ If your IP is **already** blocked: stop the containers, wait out the block (or c
 ## 🏗️ Final Architecture
 
 ```
-SSD Boot (USB 3.0)
+SSD Boot (USB bus — note the Pi 3B's own ports are USB 2.0 speed)
 └── Raspberry Pi OS Lite (64-bit)
     ├── Docker
-    │   ├── Pi-hole container        (pihole_network, ports 53/80)
+    │   ├── Pi-hole container        (ports 53/80)
     │   └── Honeygain container      (linux/amd64 via binfmt/QEMU)
     └── EarnApp                      (native systemd service)
 ```
@@ -85,7 +86,7 @@ SSD Boot (USB 3.0)
 
 1. Raspberry Pi 3B (1 GB RAM)
 2. 120 GB (or larger) SATA SSD
-3. USB 3.0 → SATA adapter (UASP-supported recommended)
+3. USB 3.0 → SATA adapter (UASP-supported recommended; the Pi 3B's ports themselves are USB 2.0-speed, so boot/read speeds are SATA-over-USB2)
 4. 5V 2.5A power adapter (official recommended)
 5. Passive heatsink / small fan
 6. MicroSD card (≥ 8 GB) — needed **once** to enable USB boot
@@ -125,8 +126,9 @@ SSD Boot (USB 3.0)
    ```
 3. Tell the Pi to boot from USB next time. **On current 64-bit Raspberry Pi OS (Bookworm) the boot config lives in `/boot/firmware/config.txt`** (on older releases it is `/boot/config.txt`):
    ```bash
-   echo 'program_usb_boot_mode=1' | sudo tee -a /boot/firmware/config.txt
-   # older releases:  echo 'program_usb_boot_mode=1' | sudo tee -a /boot/config.txt
+   grep -qx 'program_usb_boot_mode=1' /boot/firmware/config.txt 2>/dev/null \
+     || echo 'program_usb_boot_mode=1' | sudo tee -a /boot/firmware/config.txt
+   # older releases: put the same line in /boot/config.txt instead of /boot/firmware/config.txt
    sudo reboot
    ```
    > ⚠️ Do **not** use `rpi-eeprom-config` / `PROGRAM_USB_BOOT=1` — that is the **Pi 4** procedure and does nothing on a Pi 3B.
@@ -147,7 +149,7 @@ SSD Boot (USB 3.0)
 4. SSH in and confirm the root filesystem lives on the SSD:
    ```bash
    ssh <user>@pi3b-server.local
-   lsblk        # root should be on /dev/sda1 (or nvme0n1p2 etc.)
+   lsblk        # root filesystem is partition 2 (/dev/sda2); sda1 is the small FAT boot partition
    ```
 
 ---
@@ -171,11 +173,12 @@ grep -q pi3b-server /etc/hosts || echo '127.0.1.1   pi3b-server' | sudo tee -a /
 sudo reboot
 ```
 
-SSH hardening (recommended): edit `/etc/ssh/sshd_config`, set `PermitRootLogin no`, optionally move the port and switch to key-based auth, then `sudo systemctl restart ssh`.
+SSH hardening (recommended): edit `/etc/ssh/sshd_config`, set `PermitRootLogin no`, optionally move the port and switch to key-based auth, then `sudo systemctl restart ssh`. ⚠️ Add your SSH key and **test a fresh login before** disabling password authentication, or you can lock yourself out.
 
 Optional ZRAM (good on 1 GB RAM — replaces dphys-swapfile):
 ```bash
 sudo apt install -y zram-tools
+sudo apt purge -y dphys-swapfile   # avoid two swap systems fighting (harmless if absent)
 echo -e 'ALGO=zstd\nPERCENT=100\nPRIORITY=100' | sudo tee /etc/default/zramswap
 sudo systemctl enable --now zramswap
 ```
@@ -185,6 +188,7 @@ sudo systemctl enable --now zramswap
 ## Part 4 — Docker Installation
 
 ```bash
+sudo apt update && sudo apt install -y curl ca-certificates
 curl -fsSL https://get.docker.com | sudo sh
 sudo usermod -aG docker $USER
 newgrp docker        # or log out and back in
@@ -202,6 +206,7 @@ Reduce log growth (Pi 3B storage and RAM are limited) — `/etc/docker/daemon.js
 ```bash
 sudo systemctl restart docker
 ```
+> If `/etc/docker/daemon.json` already exists with other settings, **merge** these keys into it instead of replacing the file.
 
 ---
 
@@ -226,10 +231,18 @@ services:
       TZ: 'Asia/Dhaka'
       FTLCONF_webserver_api_password: 'CHANGE_ME_STRONG_PASSWORD'
       FTLCONF_dns_upstreams: '1.1.1.1;8.8.8.8'
+      # Required on Docker's default bridge network, otherwise FTL refuses
+      # DNS queries arriving via the published port from LAN clients.
+      FTLCONF_dns_listeningMode: 'ALL'
     volumes:
       - './etc-pihole:/etc/pihole'
       - './etc-dnsmasq.d:/etc/dnsmasq.d'
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 ```
 > On Pi-hole **v5 (legacy)** use `WEBPASSWORD='...'` and `DNS1` / `DNS2` instead of the `FTLCONF_*` variables.
 
@@ -249,8 +262,12 @@ docker logs pihole
 Honeygain publishes **amd64-only** images, so on the Pi 3B (arm64) you must enable QEMU/binfmt emulation first:
 
 ```bash
-docker run --privileged --rm tonistiigi/binfmt --install amd64
+sudo apt install -y qemu-user-static binfmt-support   # PERSISTENT across reboots
+docker run --privileged --rm tonistiigi/binfmt --install amd64   # register the handler now
+docker run --rm --platform linux/amd64 hello-world   # must print "Hello from Docker!"
 ```
+
+> ⚠️ The `tonistiigi/binfmt` registration alone is **lost on reboot** — after every power cycle Honeygain then fails with `exec format error`. Installing `qemu-user-static` + `binfmt-support` (above) re-registers the handler at boot, so emulation survives reboots.
 
 `~/docker/honeygain/docker-compose.yml`:
 ```yaml
@@ -259,14 +276,27 @@ services:
     container_name: honeygain
     image: honeygain/honeygain:latest
     platform: linux/amd64
-    # Official CLI flags (https://hub.docker.com/r/honeygain/honeygain):
-    command: -tou-accept -email YOU@EMAIL.COM -pass YOUR_PASSWORD -device pi3b-server
+    # Official CLI flags (https://hub.docker.com/r/honeygain/honeygain),
+    # as an argv list so passwords with spaces/colons/quotes stay intact:
+    command:
+      - '-tou-accept'
+      - '-email'
+      - 'YOU@EMAIL.COM'
+      - '-pass'
+      - 'YOUR_PASSWORD'
+      - '-device'
+      - 'pi3b-server'   # unique per device, account-wide
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     deploy:
       resources:
         limits:
           cpus: '0.5'
-          memory: 256M
+          memory: 512M
 ```
 
 ```bash
@@ -279,6 +309,7 @@ docker logs honeygain
 - `-device` must be **unique per running container** account-wide.
 - The correct flags are `-email` / `-pass` / `-device` — the image does **not** read `EMAIL`/`PASS` env vars.
 - Do **not** add a port-3000 healthcheck; Honeygain exposes no HTTP port.
+- If `docker logs honeygain` shows the container being killed (OOM), raise the memory limit step by step (512M → 768M) or remove it — constant OOM-restart loops look like churn to Honeygain.
 - Check that the device appears as "running" on your Honeygain dashboard.
 
 ---
@@ -288,6 +319,7 @@ docker logs honeygain
 Official install (arm64 is supported natively — **no emulation needed**). OS must be 64-bit:
 
 ```bash
+sudo apt install -y wget curl   # if not already present
 wget -qO- https://brightdata.com/static/earnapp/install.sh > /tmp/earnapp.sh && sudo bash /tmp/earnapp.sh
 ```
 
@@ -309,11 +341,13 @@ earnapp upgrade    # update later
 ## Part 8 — Monitoring & Maintenance
 
 ### Temperature / CPU (`/usr/local/bin/check-temp`)
+Create it with `sudo nano /usr/local/bin/check-temp` and paste:
 ```bash
 #!/bin/bash
 CPU_TEMP=$(vcgencmd measure_temp | cut -d= -f2 | cut -d. -f1)
 echo "CPU Temperature: ${CPU_TEMP}°C"
-vcgencmd measure_clock arm
+CPU_CLOCK_HZ=$(vcgencmd measure_clock arm | cut -d= -f2)
+echo "CPU Frequency: $((CPU_CLOCK_HZ / 1000000)) MHz"
 free -h
 # Alert above 75°C (uses awk — bc is NOT installed by default)
 if awk -v t="$CPU_TEMP" 'BEGIN{exit !(t > 75)}'; then
@@ -326,6 +360,7 @@ sudo chmod +x /usr/local/bin/check-temp
 ```
 
 ### Service health check (`/usr/local/bin/service-health`)
+Create it with `sudo nano /usr/local/bin/service-health` and paste:
 ```bash
 #!/bin/bash
 echo "=== Service Health — $(date) ==="
@@ -341,13 +376,19 @@ sudo chmod +x /usr/local/bin/service-health
 ```
 
 ### Weekly backup of compose files (`/usr/local/bin/backup-services`)
+Create it with `sudo nano /usr/local/bin/backup-services` and paste:
 ```bash
 #!/bin/bash
 BACKUP_DIR="$HOME/backups/docker-compose"; DATE=$(date +%Y%m%d_%H%M%S)
 mkdir -p "$BACKUP_DIR"
 tar -czf "$BACKUP_DIR/docker-backup-$DATE.tar.gz" "$HOME"/docker/*/docker-compose.yml 2>/dev/null
+TAR_RC=$?
 find "$BACKUP_DIR" -name '*.tar.gz' -mtime +7 -delete
-echo "Backup completed: docker-backup-$DATE.tar.gz"
+if [ "$TAR_RC" -eq 0 ]; then
+  echo "Backup completed: docker-backup-$DATE.tar.gz"
+else
+  echo "Backup FAILED (tar exit $TAR_RC) — no compose files found under $HOME/docker/"
+fi
 ```
 ```bash
 sudo chmod +x /usr/local/bin/backup-services
@@ -380,7 +421,7 @@ Re-flash the microSD and repeat Part 1 if the OTP bit never got set. `rpi-eeprom
 **Port 53 already in use / Pi-hole won't start**
 ```bash
 sudo ss -tulpn | grep ':53'      # ss is preinstalled; netstat is NOT
-# If systemd-resolved is squatting on 53 (it is NOT enabled by default on Raspberry Pi OS Lite):
+# Only if the output above shows systemd-resolved on :53 (it is NOT enabled by default on Raspberry Pi OS Lite):
 sudo systemctl stop systemd-resolved && sudo systemctl disable systemd-resolved
 docker restart pihole
 ```
@@ -397,7 +438,7 @@ docker logs honeygain
 ```
 - Did you pass `-tou-accept`? Without it the container exits silently.
 - Is the `-device` name unique?
-- Do you actually have amd64 emulation? Re-run the `tonistiigi/binfmt` command and `docker run --rm --platform linux/amd64 hello-world` to prove it.
+- Do you actually have **persistent** amd64 emulation? The `tonistiigi/binfmt` registration alone is lost on reboot → install `qemu-user-static binfmt-support`, reboot once, then prove it with `docker run --rm --platform linux/amd64 hello-world`.
 
 **EarnApp problems**
 ```bash
@@ -450,7 +491,7 @@ docker system prune -f
 /usr/local/bin/backup-services
 docker compose -f ~/docker/pihole/docker-compose.yml pull && docker compose -f ~/docker/pihole/docker-compose.yml up -d
 docker compose -f ~/docker/honeygain/docker-compose.yml pull && docker compose -f ~/docker/honeygain/docker-compose.yml up -d
-sudo smartctl -a /dev/sda        # needs: sudo apt install smartmontools
+sudo smartctl -a /dev/sda        # needs: sudo apt install smartmontools (adapter must support SMART; SSD may not be sda)
 ```
 
 **Emergency recovery**

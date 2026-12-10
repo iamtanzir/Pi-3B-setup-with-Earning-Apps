@@ -1,0 +1,13 @@
+# This repo ships Linux shell scripts: always check out text files with LF
+# line endings, even when cloned on Windows (CRLF breaks bash shebangs and
+# silently corrupts .env values).
+*                 text=auto eol=lf
+*.png             binary
+*.jpg             binary
+*.jpeg            binary
+*.gif             binary
+*.ico             binary
+*.sh              text eol=lf
+*.py              text eol=lf
+*.svg             text eol=lf
+.env.example      text eol=lf
